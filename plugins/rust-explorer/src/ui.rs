@@ -1,6 +1,6 @@
 ﻿//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
-//! address pill) and the status line are painted by hand (double buffered, eased hover, click flash); the file list is the
-//! native list themed dark with taller rows. Everything is scaled by the system DPI.
+//! commands) and the status line (path parts, counts) are painted by hand (double buffered, eased hover, click flash); the
+//! file list is the native list themed dark with taller rows. Everything is scaled by the system DPI.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
@@ -27,7 +27,6 @@ const BACK: i32 = 1;
 const FWD: i32 = 2;
 const UP: i32 = 3;
 const RELOAD: i32 = 4;
-const SEARCH: i32 = 5;
 const VIEW: i32 = 6;
 const PLUS: i32 = 7;
 const MORE: i32 = 8; // the folder menu
@@ -35,20 +34,6 @@ const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 com
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100; // + index
 const CLOSE: i32 = 200; // + index
-const CRUMB: i32 = 400; // + index: a part of the path in the address pill
-
-thread_local! {
-    static CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) }; // where each path part was painted
-    static SEARCHING: RefCell<Option<String>> = const { RefCell::new(None) }; // the list shows hits for this query
-}
-
-/// The list shows search hits for `q` (None: a folder again); the pill says so instead of showing the path.
-pub fn set_search(q: Option<String>) { SEARCHING.set(q); }
-
-/// Folder of the path part `i` of the address pill.
-pub fn crumb_path(i: usize) -> Option<PathBuf> { CRUMBS.with_borrow(|c| c.get(i).map(|x| x.1.clone())) }
-
-fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with_borrow(|c| c.iter().position(|(r, _)| inside(r, x, y))) }
 
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
@@ -69,7 +54,6 @@ thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) }; // something is still easing: paint another frame
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static PRESS: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) };
-    static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
 }
 
 pub fn init_scale() {
@@ -248,7 +232,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let of = SelectObject(dc, f_big);
                 text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
                 SelectObject(dc, f_txt);
-                let msg = if SEARCHING.with_borrow(|s| s.is_some()) { t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容") } else { t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空") };
+                let msg = t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空");
                 text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
                 SelectObject(dc, of);
                 DeleteObject(f_big);
@@ -408,7 +392,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
@@ -423,12 +407,9 @@ fn layout(cw: i32, n: usize) -> Layout {
     let btn = |i: i32| rc(sc(12) + i * (bs + sc(4)), by0, sc(12) + i * (bs + sc(4)) + bs, by1);
     let more = rc(cw - sc(12) - bs, by0, cw - sc(12), by1);
     let view = rc(more.left - sc(4) - bs, by0, more.left - sc(4), by1);
-    let search = rc(view.left - sc(4) - bs, by0, view.left - sc(4), by1);
     let reload = btn(3);
-    // command buttons only while the address pill keeps a usable width
     let cmds: Vec<RECT> = if cw >= sc(900) { (4..9).map(btn).collect() } else { vec![] };
-    let pill = rc(cmds.last().unwrap_or(&reload).right + sc(8), by0, search.left - sc(8), by1);
-    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
+    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, view, more, cmds }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -436,25 +417,11 @@ fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >=
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
-    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus)] {
+    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus)] {
         if inside(r, x, y) { return k; }
     }
     for (i, r) in l.cmds.iter().enumerate() { if inside(r, x, y) { return CMD + i as i32; } }
     NONE
-}
-
-/// Puts the address box inside the pill.
-pub fn place_edit(chrome: HWND) {
-    unsafe {
-        let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
-        if edit.is_null() { return; }
-        let mut r: RECT = std::mem::zeroed();
-        GetClientRect(chrome, &mut r);
-        let p = layout(r.right, 1).pill;
-        let eh = sc(20);
-        MoveWindow(edit, p.left + sc(40), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(40) - sc(16)).max(0), eh, 1);
-        if GetFocus() != edit { ShowWindow(edit, SW_HIDE); } // the path parts are painted instead until the pill is clicked
-    }
 }
 
 // ---------- painting ----------
@@ -524,8 +491,8 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     // everything painting needs from the window state, copied out so nothing is borrowed while drawing
-    let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone())));
-    let Some((labels, active, can_back, can_fwd, thumbs, edit, dir)) = snap else { EndPaint(hwnd, &ps); return };
+    let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs)));
+    let Some((labels, active, can_back, can_fwd, thumbs)) = snap else { EndPaint(hwnd, &ps); return };
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
@@ -561,7 +528,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
-    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E8FD}" } else { "\u{E80A}" }, true), (MORE, l.more, "\u{E712}", true)] {
+    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (VIEW, l.view, if thumbs { "\u{E8FD}" } else { "\u{E80A}" }, true), (MORE, l.more, "\u{E712}", true)] {
         if enabled { glow(dc, k, r, pal().bg, pal().hover, sc(8), hot == k); }
         text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
     }
@@ -570,53 +537,6 @@ unsafe fn paint_chrome(hwnd: HWND) {
         glow(dc, CMD + i as i32, *r, pal().bg, pal().hover, sc(8), hot == CMD + i as i32);
         text(dc, CMD_GLYPHS[i], *r, pal().text, DT_CENTER);
     }
-
-    // address pill: accent outline while it is being edited
-    let focused = !edit.is_null() && GetFocus() == edit;
-    let f = hv(2000, focused);
-    fill(dc, l.pill, mix(pal().line, pal().accent, f), sc(18));
-    fill(dc, rc(l.pill.left + 1, l.pill.top + 1, l.pill.right - 1, l.pill.bottom - 1), pill(), sc(17));
-    SelectObject(dc, f_glyph);
-    let searching = SEARCHING.with_borrow(|s| s.clone());
-    text(dc, if searching.is_some() { "\u{E721}" } else { "\u{E838}" }, rc(l.pill.left + sc(10), l.pill.top, l.pill.left + sc(38), l.pill.bottom), mix(pal().dim, pal().accent, f), DT_CENTER);
-    // not being edited: the path as clickable parts, like Windows 11 Explorer ("C: > Users > me"); the edit box is hidden
-    let mut crumbs = vec![];
-    if !focused {
-        let (x0, x1) = (l.pill.left + sc(40), l.pill.right - sc(12));
-        let (t, b) = (l.pill.top + sc(5), l.pill.bottom - sc(5));
-        if let Some(q) = &searching {
-            SelectObject(dc, f_txt);
-            text(dc, &format!("Results for \u{201C}{q}\u{201D}"), rc(x0 + sc(6), l.pill.top, x1, l.pill.bottom), pal().accent, DT_LEFT);
-        } else {
-            let parts = crumbs_of(&dir);
-            let width = |s: &str| { let mut r = rc(0, 0, 0, 0); DrawTextW(dc, w(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX); r.right + sc(16) };
-            let chev = sc(18);
-            SelectObject(dc, f_txt);
-            let ws: Vec<i32> = parts.iter().map(|p| width(&p.0)).collect();
-            // too long: drop parts from the left; a "..." part then opens the last one dropped
-            let mut first = 0;
-            while first + 1 < parts.len() && ws[first..].iter().sum::<i32>() + chev * (parts.len() - first) as i32 + width("\u{2026}") > x1 - x0 { first += 1; }
-            let mut shown: Vec<(String, PathBuf, i32)> = vec![];
-            if first > 0 { shown.push(("\u{2026}".into(), parts[first - 1].1.clone(), width("\u{2026}"))); }
-            shown.extend(parts[first..].iter().zip(&ws[first..]).map(|(p, &wd)| (p.0.clone(), p.1.clone(), wd)));
-            let mut x = x0;
-            let last = shown.len().saturating_sub(1);
-            for (i, (label, path, wd)) in shown.into_iter().enumerate() {
-                let r = rc(x, t, (x + wd).min(x1), b);
-                glow(dc, CRUMB + i as i32, r, pill(), pal().hover, sc(8), hot == CRUMB + i as i32);
-                SelectObject(dc, f_txt);
-                text(dc, &label, r, if i == last { pal().text } else { mix(pal().dim, pal().text, if hot == CRUMB + i as i32 { 1.0 } else { 0.35 }) }, DT_CENTER);
-                crumbs.push((r, path));
-                x = r.right;
-                if i < last {
-                    SelectObject(dc, f_small);
-                    text(dc, "\u{E76C}", rc(x, t, x + chev, b), mix(pal().dim, pill(), 0.3), DT_CENTER);
-                    x += chev;
-                }
-            }
-        }
-    }
-    CRUMBS.set(crumbs);
 
     fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0); // hairline under the chrome
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
@@ -629,7 +549,35 @@ unsafe fn paint_chrome(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
-/// Item / selection counts and the sort order, along the bottom edge.
+thread_local! {
+    static STATUS_CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) }; // where each path part was painted
+    static STATUS_HOT: Cell<i32> = const { Cell::new(-1) }; // the path part under the pointer
+}
+
+/// Folder of the status line's path part `i` (None: no such part).
+pub fn status_crumb_path(i: usize) -> Option<PathBuf> { STATUS_CRUMBS.with_borrow(|c| c.get(i).map(|x| x.1.clone())) }
+
+fn status_crumb_at(x: i32, y: i32) -> Option<usize> { STATUS_CRUMBS.with_borrow(|c| c.iter().position(|(r, _)| inside(r, x, y))) }
+
+/// The folder of the path part clicked in the status line.
+pub fn status_pick(x: i32, y: i32) -> Option<PathBuf> { status_crumb_at(x, y).and_then(status_crumb_path) }
+
+/// Lights the path part under the pointer and repaints the status line when that changed.
+pub unsafe fn status_motion(h: HWND, x: i32, y: i32) {
+    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+    TrackMouseEvent(&mut tme);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
+    let i = if inside(&strip, x, y) { status_crumb_at(x, y).map_or(-1, |i| i as i32) } else { -1 };
+    if STATUS_HOT.replace(i) != i { status_dirty(h); }
+}
+
+pub unsafe fn status_leave(h: HWND) {
+    if STATUS_HOT.replace(-1) != -1 { status_dirty(h); }
+}
+
+/// The path parts (clickable, never editable), the item / selection counts and the sort order, along the bottom edge.
 pub unsafe fn paint_status(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(h, &mut ps);
@@ -652,10 +600,10 @@ pub unsafe fn paint_status(h: HWND) {
                 n += 1;
                 if !r.dir { bytes += r.size; }
             }
-            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes)
+            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes, s.dir.clone())
         })
     });
-    if let Some((n, sel, bytes)) = snap {
+    if let Some((n, sel, bytes, dir)) = snap {
         let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", s);
         let left = match (sel, bytes) {
             (0, _) => items_text(n),
@@ -671,12 +619,51 @@ pub unsafe fn paint_status(h: HWND) {
         ][SORT_COL.load(Relaxed).min(3)];
         let right = format!("{by} {}", if SORT_ASC.load(Relaxed) { "\u{2191}" } else { "\u{2193}" });
         let f = font(12, 400, ui_face()) as HFONT;
+        let fg = font(11, 400, winrust_common::style::icon_face()) as HFONT; // the chevrons between the path parts
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
-        text(dc, &left, rc(strip.left + sc(14), strip.top, strip.right / 2, strip.bottom), pal().dim, DT_LEFT);
-        text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+        let width = |s: &str| { let mut r = rc(0, 0, 0, 0); DrawTextW(dc, w(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX); r.right + sc(12) };
+        // the sort order sits on the right: it tells how much room the path parts and the counts have
+        let end = strip.right - width(&right) - sc(8);
+        let room = (end - width(&left) - sc(12)).max(strip.left + sc(14));
+        // the path as clickable parts ("C: > Users > me"), moved here from the top so it is never edited by accident
+        let (x0, t, b) = (strip.left + sc(14), strip.top + sc(4), strip.bottom - sc(4));
+        let chev = sc(16);
+        let parts = crumbs_of(&dir);
+        let ws: Vec<i32> = parts.iter().map(|p| width(&p.0)).collect();
+        // too long: drop parts from the left; a "..." part then opens the last one dropped
+        let mut first = 0;
+        while first + 1 < parts.len() && x0 + ws[first..].iter().sum::<i32>() + chev * (parts.len() - first) as i32 + width("\u{2026}") > room { first += 1; }
+        let mut shown: Vec<(String, PathBuf, i32)> = vec![];
+        if first > 0 { shown.push(("\u{2026}".into(), parts[first - 1].1.clone(), width("\u{2026}"))); }
+        shown.extend(parts[first..].iter().zip(&ws[first..]).map(|(p, &wd)| (p.0.clone(), p.1.clone(), wd)));
+        let hot = STATUS_HOT.get();
+        let mut crumbs = vec![];
+        let mut x = x0;
+        let last = shown.len().saturating_sub(1);
+        for (i, (label, path, wd)) in shown.into_iter().enumerate() {
+            let r = rc(x, t, (x + wd).min(room), b);
+            if hot == i as i32 { fill(dc, r, pal().hover, sc(8)); }
+            text(dc, &label, r, if hot == i as i32 || i == last { pal().text } else { pal().dim }, DT_CENTER);
+            crumbs.push((r, path));
+            x = r.right;
+            if i < last {
+                SelectObject(dc, fg);
+                text(dc, "\u{E76C}", rc(x, t, (x + chev).min(room), b), pal().dim, DT_CENTER);
+                SelectObject(dc, f);
+                x = (x + chev).min(room);
+            }
+        }
+        let with_path = !crumbs.is_empty();
+        if hot >= crumbs.len() as i32 { STATUS_HOT.set(-1); }
+        STATUS_CRUMBS.set(crumbs);
+        // the counts go after the path parts
+        let left_x = if with_path { (x + sc(12)).min(end) } else { x0 };
+        text(dc, &left, rc(left_x, strip.top, end.max(left_x), strip.bottom), pal().dim, DT_LEFT);
+        text(dc, &right, rc(end, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
         SelectObject(dc, of);
         DeleteObject(f);
+        DeleteObject(fg);
     }
     EndPaint(h, &ps);
 }
@@ -700,10 +687,10 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
     match m {
         WM_PAINT => paint_chrome(h),
         WM_ERASEBKGND => return 1,
-        WM_SIZE => { place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
+        WM_SIZE => { InvalidateRect(h, ptr::null(), 0); } // the tabs re-flow: repaint it all
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
         WM_MOUSEMOVE => {
-            let k = match hit(&layout_now(), x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
+            let k = hit(&layout_now(), x, y);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             if HOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
@@ -713,42 +700,16 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
-            let l = layout_now();
-            let k = hit(&l, x, y);
-            if k == NONE {
-                if let Some(i) = crumb_at(x, y) {
-                    PRESS.set((CRUMB + i as i32, now()));
-                    PostMessageW(GetParent(h), WM_UI, 21, i as isize); // a path part: go there
-                } else if inside(&l.pill, x, y) {
-                    // the rest of the pill: type a path
-                    let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
-                    SetFocus(edit);
-                    SendMessageW(edit, EM_SETSEL, 0, -1);
-                }
-                InvalidateRect(h, ptr::null(), 0);
-                return 0;
-            }
+            let k = hit(&layout_now(), x, y);
+            if k == NONE { return 0; }
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
             let (act, idx) = match k {
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), PLUS => (3, 0),
+                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), VIEW => (8, 0), MORE => (23, 0), PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
             PostMessageW(GetParent(h), WM_UI, act, idx);
-        }
-        WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {
-            // edit got / lost focus: shown only while typing (the path parts otherwise), outline colour
-            ShowWindow(lp as HWND, if (wp >> 16) == 0x0100 { SW_SHOW } else { SW_HIDE });
-            InvalidateRect(h, ptr::null(), 0);
-        }
-        WM_CTLCOLOREDIT => {
-            // the address box: white text on the pill's colour
-            let dc = wp as HDC;
-            SetTextColor(dc, pal().text);
-            SetBkColor(dc, pill());
-            if BRUSH.get() == 0 { BRUSH.set(CreateSolidBrush(pill()) as isize); }
-            return BRUSH.get();
         }
         WM_RBUTTONUP => {
             // right click on a pinned folder: unpin it
